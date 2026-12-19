@@ -16,7 +16,7 @@ use crate::btree::interior::{merge, split_leaf};
 use crate::btree::iter::{BtreeTrans, CommitFlags, CommitOpts, UpdateTriggerFlags,
     TransAttempt};
 use crate::btree::journal_overlay::{self, JournalKeys};
-use crate::btree::key_cache::{btree_insert_key_cached, btree_key_cache_drop, key_buf};
+use crate::btree::key_cache::{btree_insert_key_cached, btree_key_cache_drop, key_buf, key_buf_gfp};
 use crate::btree::locking::BtreeBkeyCachedCommon;
 use crate::btree::node::BtreeNode;
 use crate::btree::path::{LockedNode, NodePtr, PathIdx, Paths, PathsUpdates};
@@ -36,7 +36,7 @@ use crate::journal::journal::{JournalFlag, JournalResFlags,
 use crate::journal::flush_wait::Flush;
 use crate::journal::pins::{JournalEntryPin, JournalPinType};
 use crate::journal::validate::journal_entry_validate;
-use crate::locking::MemallocFlags;
+use crate::locking::{retry_gfp, MemallocFlags};
 use crate::os::kernel::{likely, prefetch, unlikely};
 use crate::sb::errors_format::SbErrorId;
 use crate::util::backtrace::{prt_current_backtrace, prt_symbol};
@@ -231,7 +231,10 @@ impl BtreeTrans<'_> {
                     self.unlock_updates_write(paths);
                     self.unlock_from(paths, crate::ret_ip!());
 
-                    let Some(new_k) = key_buf(new_u64s) else {
+                    let new_k = key_buf_gfp(new_u64s, retry_gfp())
+                        .or_else(|| fs.btree.key_cache.steal_key_buf(self, new_u64s))
+                        .or_else(|| key_buf(new_u64s));
+                    let Some(new_k) = new_k else {
                         fs.log().err(message!(
                             "error allocating memory for key cache key, btree {btree} u64s {new_u64s}"));
                         return fs.throw(Errcode::ENOMEM_btree_key_cache_insert);

@@ -6,7 +6,7 @@ use crate::btree::bbpos::Blbpos;
 use crate::btree::bkey::{bkey_val_to_text, BkeySC};
 use crate::btree::iter::{BtreeIter, BtreeIterFlags, TransAttempt};
 use crate::btree::journal_overlay::peek_max;
-use crate::btree::key_cache::{key_buf, LockedEntry, BkeyCachedFlag,
+use crate::btree::key_cache::{key_buf, key_buf_gfp, LockedEntry, BkeyCachedFlag,
     BkeyCached, BkeyCachedKey};
 use crate::btree::path::{NodePtr, PathIdx, Paths};
 use crate::btree::trans::BtreeTrans;
@@ -33,9 +33,13 @@ impl BtreeTrans<'_> {
     {
         let fs = self.fs();
 
-        let new_k = match t.allocate_dropping_locks_in(paths, |_| {
-            key_buf(key_u64s).ok_or(BchError::from(Errcode::ENOMEM_btree_key_cache_fill))
-        }) {
+        let enomem = || BchError::from(Errcode::ENOMEM_btree_key_cache_fill);
+        let new_k = match t.allocate_dropping_locks_in(paths, |gfp| key_buf_gfp(key_u64s, gfp).ok_or_else(enomem))
+            .or_else(|e| match e.matches(Errno::ENOMEM).then(|| fs.btree.key_cache.steal_key_buf(self, key_u64s)) {
+                Some(Some(k)) => Ok(k),
+                Some(None) => t.allocate_dropping_locks_in(paths, |_| key_buf(key_u64s).ok_or_else(enomem)),
+                None => Err(e),
+            }) {
             Ok(new_k) => new_k,
             Err(e) if e.matches(Errno::ENOMEM) => {
                 crate::ratelimit!(fs.log()).err(crate::message!(
@@ -72,17 +76,20 @@ impl BtreeTrans<'_> {
         let key_u64s = (key_u64s * 3 / 2).min(256).next_power_of_two();
 
         let srcu;
-        let mut ck = match self.bkey_cached_alloc(t, paths, btree, key_u64s)? {
+        let mut ck = match self.bkey_cached_alloc(t, paths, btree, key_u64s, true)? {
             Some(got) => got,
             None => {
                 srcu = fs.btree.trans.barrier.read_lock();
                 match bc.bkey_cached_reuse(&srcu) {
                     Some(got) => got,
-                    None => {
-                        crate::ratelimit!(fs.log()).err(crate::message!(
-                            "error allocating memory for key cache item, btree {btree}"));
-                        return fs.throw(Errcode::ENOMEM_btree_key_cache_create);
-                    }
+                    None => match self.bkey_cached_alloc(t, paths, btree, key_u64s, false)? {
+                        Some(got) => got,
+                        None => {
+                            crate::ratelimit!(fs.log()).err(crate::message!(
+                                "error allocating memory for key cache item, btree {btree}"));
+                            return fs.throw(Errcode::ENOMEM_btree_key_cache_create);
+                        }
+                    },
                 }
             }
         };

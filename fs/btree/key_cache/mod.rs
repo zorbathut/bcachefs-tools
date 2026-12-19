@@ -43,7 +43,7 @@ use crate::os::slab::KmemCache;
 use crate::os::workqueue::{Queue, ReffedWork};
 use crate::prt;
 use crate::errcode::init_or;
-use crate::util::alloc::{Box, Flags, Global};
+use crate::util::alloc::{AllocGfp, Box, Flags, Global};
 use crate::util::backref::BackRef;
 use crate::util::hash::GoldenRatio;
 use crate::util::place::{Contained, Placed, PlacedDrop};
@@ -392,6 +392,22 @@ impl FsBtreeKeyCache {
     fn bkey_cached_reuse<'s>(&'s self, srcu: &'s SrcuReadGuard<'_>) -> Option<LockedEntry<'s>> {
         self.evict_first(self.keys_from(0, srcu).map(|(_, ck)| ck))
     }
+
+    /// A key buffer of at least @u64s, taken from a clean entry that's evicted
+    /// and freed: when there's no memory for one, as cannibalize is for btree
+    /// nodes, so a fill or commit under NOIO needn't wait on reclaim.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn steal_key_buf(&self, trans: &BtreeTrans<'_>, u64s: usize) -> Option<KeyBuf> {
+        let srcu = self.fs().btree.trans.barrier.read_lock();
+        let mut ck = self.keys_from(0, &srcu).map(|(_, ck)| ck).filter(|ck| !ck.dirty()).find_map(|ck| {
+            let mut ck = bkey_cached_lock_for_evict(ck)?;
+            (ck.contents().key_room() >= u64s && self.bkey_cached_evict(&mut ck)).then_some(ck)
+        })?;
+        let k = ck.contents_mut().k.take();
+        self.bkey_cached_free(trans, ck);
+        k
+    }
 }
 
 /// An entry's key buffer: the commit path reallocates it as its key grows.
@@ -399,7 +415,12 @@ pub(crate) type KeyBuf = DstRoomIn<BkeyI, Box<[u64]>>;
 
 /// A key buffer of @u64s, holding a deleted key.
 pub(crate) fn key_buf(u64s: usize) -> Option<KeyBuf> {
-    Box::try_zeroed_slice_in(u64s, Global).ok().map(DstRoomIn::init_storage)
+    key_buf_gfp(u64s, Flags::empty())
+}
+
+/// key_buf(), allocated with @gfp.
+pub(crate) fn key_buf_gfp(u64s: usize, gfp: Flags) -> Option<KeyBuf> {
+    Box::try_zeroed_slice_in(u64s, Global.with_flags(gfp)).ok().map(Box::into_unflagged).map(DstRoomIn::init_storage)
 }
 
 /// What an entry's lock protects: written with it write locked, read with it
@@ -439,14 +460,17 @@ struct NewEntry<'a, const PCPU: bool> {
 impl<'a, const PCPU: bool> NewEntry<'a, PCPU> {
     /// Not inlined: bkey_cached_alloc() has one for each PCPU, and only one
     /// runs.
+    /// With @may_fail, its blocking attempt may fail, for bkey_cached_reuse()
+    /// to serve instead.
     #[inline(never)]
-    fn alloc(t: &TransAttempt<'_, '_>, paths: &mut Paths<'_>, pending: &'a Pending<PCPU>, key_u64s: usize)
-        -> Result<LockedEntry<'a>, BchError>
+    fn alloc(t: &TransAttempt<'_, '_>, paths: &mut Paths<'_>, pending: &'a Pending<PCPU>, key_u64s: usize,
+             may_fail: bool) -> Result<LockedEntry<'a>, BchError>
     {
         let enomem = || BchError::from(Errcode::ENOMEM_btree_key_cache_create);
 
-        t.allocate_dropping_locks_in(paths, |_| {
-            let (ck, held) = match pending.alloc().map_err(|_| enomem())? {
+        t.allocate_dropping_locks_in(paths, |gfp| {
+            let gfp = if may_fail { gfp } else { Flags::empty() };
+            let (ck, held) = match pending.alloc_gfp(gfp).map_err(|_| enomem())? {
                 Allocated::Made(ck, held) => (ck, held),
                 Allocated::Uninit(m) => {
                     let ck = m.init(Cached::new())?;
@@ -454,7 +478,7 @@ impl<'a, const PCPU: bool> NewEntry<'a, PCPU> {
                 }
             };
             let mut ck = NewEntry { pending, ck: Some(LockedEntry::new(&ck.ck, held)) };
-            let k = key_buf(key_u64s).ok_or_else(enomem)?;
+            let k = key_buf_gfp(key_u64s, gfp).ok_or_else(enomem)?;
             ck.ck.as_mut().expect("a new entry").contents_mut().k = Some(k);
             Ok(ck)
         }).map(NewEntry::into_entry)
@@ -477,16 +501,17 @@ impl<const PCPU: bool> Drop for NewEntry<'_, PCPU> {
 
 impl BtreeTrans<'_> {
     /// An entry with its key's buffer of @key_u64s, locked; None if there's no
-    /// memory for one.
-    fn bkey_cached_alloc(&self, t: &TransAttempt<'_, '_>, paths: &mut Paths<'_>, btree: Btree, key_u64s: usize)
-        -> Result<Option<LockedEntry<'_>>, BchError>
+    /// memory for one - which, with @may_fail, is short of what reclaim could
+    /// free.
+    fn bkey_cached_alloc(&self, t: &TransAttempt<'_, '_>, paths: &mut Paths<'_>, btree: Btree, key_u64s: usize,
+                         may_fail: bool) -> Result<Option<LockedEntry<'_>>, BchError>
     {
         let bc = &self.fs().btree.key_cache;
 
         let ck = if btree_uses_pcpu_readers(btree) {
-            NewEntry::alloc(t, paths, &bc.pending_pcpu, key_u64s)
+            NewEntry::alloc(t, paths, &bc.pending_pcpu, key_u64s, may_fail)
         } else {
-            NewEntry::alloc(t, paths, &bc.pending, key_u64s)
+            NewEntry::alloc(t, paths, &bc.pending, key_u64s, may_fail)
         };
         match ck {
             Ok(ck) => Ok(Some(ck)),
