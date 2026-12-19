@@ -91,7 +91,8 @@ use crate::data_structures::cuckoo::{Contents, Cuckoo, CuckooHasher, CuckooItem,
 use crate::data_structures::cuckoo::fixed::{key_of, key_slots, settle, Core, NotIn, Probe, Seeds, Slot, Table};
 use crate::os::kernel::random_u64;
 use crate::prt;
-use crate::util::alloc::AllocError;
+use crate::locking::retry_gfp;
+use crate::util::alloc::{flags, AllocError, Flags};
 use crate::util::rcu::{read_lock, RcuArray, RcuArrayBox, RcuArrayBuf, RcuArrayHead,
     RcuArrayWriter, ReadGuard};
 use crate::util::thin::{ThinBox, ThinRef};
@@ -274,7 +275,9 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
                 Ok(old) => return Ok(old),
                 Err(full) => full,
             };
-            self.grow(full, nofail)?;
+            // blocking, as before the rehash lock was NOIO: an insert has
+            // nowhere else to go
+            self.grow(full, if nofail { flags::NOFAIL } else { Flags::empty() })?;
         }
     }
 
@@ -285,7 +288,7 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
         assert!(item.storable(), "cuckoo: an item that can't be in a table");
         self.try_put(item, false, &read_lock())
             .map(|old| old.is_none())
-            .map_err(|full| move || self.grow(full, false))
+            .map_err(|full| move || self.grow(full, retry_gfp()))
     }
 
     fn try_put(&self, item: I, replace: bool, g: &ReadGuard) -> Result<Option<I>, Full> {
@@ -358,7 +361,9 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
 
     /// What @full asked for, unless another rehash beat us to it: a newer
     /// table, and the older drained.
-    fn grow(&self, full: Full, nofail: bool) -> Result<(), AllocError> {
+    /// Allocating with @gfp - the caller's, from outside the rehash lock,
+    /// whose NOIO would make retry_gfp() fail fast for everyone.
+    fn grow(&self, full: Full, gfp: Flags) -> Result<(), AllocError> {
         let g = self.lock.lock();
         let newest = self.tables_locked(&g).last();
 
@@ -368,11 +373,11 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
             while !fits::<W>(bits, nr, &self.faults) {
                 bits += 1;
             }
-            self.link(&g, bits, nofail)?;
+            self.link(&g, bits, gfp)?;
             saw!(self.faults, rehash);
         }
         // an allocation failure leaves the rest to the next
-        let _ = self.drain(&g);
+        let _ = self.drain(&g, gfp);
         Ok(())
     }
 
@@ -387,6 +392,8 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
 
     /// Past what roomy() allows, a rehash now.
     pub(super) fn grow_early(&self) -> Result<(), AllocError> {
+        // a rehash left for later if it fails
+        let gfp = retry_gfp();
         // most often there's room: seen without the lock, which every caller
         // would otherwise take
         if self.tables(&read_lock()).last().is_none_or(|t| self.roomy(t.bits())) {
@@ -403,9 +410,9 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
         while !self.roomy(bits) {
             bits += 1;
         }
-        self.link(&g, bits, false)?;
+        self.link(&g, bits, gfp)?;
         saw!(self.faults, rehash);
-        let _ = self.drain(&g);
+        let _ = self.drain(&g, gfp);
         Ok(())
     }
 
@@ -422,6 +429,7 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
     /// A quarter as full as roomy() allows, or less: a rehash into the table
     /// twice the smallest it allows.
     pub(super) fn shrink_sparse(&self) -> Result<(), AllocError> {
+        let gfp = retry_gfp();
         // most often it's not: seen without the lock, as grow_early()
         if self.tables(&read_lock()).last().is_none_or(|t| self.shrunk(t.bits()).is_none()) {
             return Ok(());
@@ -431,22 +439,22 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
         let Some(newest) = self.tables_locked(&g).last() else { return Ok(()) };
         let Some(bits) = self.shrunk(newest.bits()) else { return Ok(()) };
 
-        self.link(&g, bits, false)?;
+        self.link(&g, bits, gfp)?;
         saw!(self.faults, shrunk);
-        let _ = self.drain(&g);
+        let _ = self.drain(&g, gfp);
         Ok(())
     }
 
-    fn link(&self, g: &Held<'_>, bits: u32, nofail: bool) -> Result<(), AllocError> {
+    fn link(&self, g: &Held<'_>, bits: u32, gfp: Flags) -> Result<(), AllocError> {
         let seeds: Seeds = core::array::from_fn(|_| random_u64());
         let head = Head { core: Core::new(seeds), next: AtomicPtr::default() };
-        let new = if nofail {
+        let new = if gfp.contains(flags::NOFAIL) {
             RcuArray::<Slot<I>, Head>::alloc_nofail(1 << bits, head)
         } else {
             if self.faults.alloc_fail() {
                 return Err(AllocError);
             }
-            RcuArray::<Slot<I>, Head>::alloc(1 << bits, head)?
+            RcuArray::<Slot<I>, Head>::alloc_gfp(1 << bits, head, gfp)?
         };
 
         match self.tables_locked(g).last() {
@@ -459,11 +467,11 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
         Ok(())
     }
 
-    fn drain(&self, g: &Held<'_>) -> Result<(), AllocError> {
+    fn drain(&self, g: &Held<'_>, gfp: Flags) -> Result<(), AllocError> {
         while let Some(old) = self.locked(g) {
             let Some(next) = NonNull::new(old.head.next.load(Relaxed)) else { break };
             for s in old.slots {
-                self.retire(g, s, true)?;
+                self.retire(g, s, true, gfp)?;
             }
             // @old isn't used past this, and keeps its link to @next for the
             // readers still walking from it
@@ -475,7 +483,7 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
 
     /// @s, in a table with a newer one, retired: its item moved to the newest
     /// - or, unless @keep, dropped.
-    fn retire(&self, g: &Held<'_>, s: &Slot<I>, keep: bool) -> Result<(), AllocError> {
+    fn retire(&self, g: &Held<'_>, s: &Slot<I>, keep: bool, gfp: Flags) -> Result<(), AllocError> {
         loop {
             // what's read of an entry is under RCU: a remove needs no lock
             let rcu = read_lock();
@@ -502,7 +510,7 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
                 Err(NotIn::NoChain) => {
                     saw!(self.faults, grown);
                     drop(rcu);
-                    self.link(g, t.bits() + 1, false)?;
+                    self.link(g, t.bits() + 1, gfp & !flags::NOFAIL)?;
                     continue;
                 }
                 Err(_) => {
@@ -525,7 +533,7 @@ impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Cuckoo<I, S, W, M>
     pub(super) fn empty(&self, g: &Held<'_>) {
         for t in self.tables_locked(g) {
             for s in t.slots {
-                let _ = self.retire(g, s, false);
+                let _ = self.retire(g, s, false, Flags::empty());
             }
         }
 

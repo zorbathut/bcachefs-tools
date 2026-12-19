@@ -39,7 +39,7 @@ use core::hash::{BuildHasher, Hash};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use crate::locking::{ByteLock, ExclusiveGuard, Locked, Published};
+use crate::locking::{ByteLock, ExclusiveGuard, Locked, Noio, Published};
 use crate::types::CacheAligned;
 use crate::util::alloc::AllocError;
 use crate::util::backref::BackRef;
@@ -365,8 +365,10 @@ pub struct Cuckoo<I: CuckooItem = u64, S = SipHash13Key, const W: usize = 2, M: 
     tables:  Published<RcuArray<Slot<I>, Head>>,
     faults:  Faults,
     _writer: CacheAligned,
-    /// Rehashes', and clear()'s
-    lock:    Locked<ByteLock>,
+    /// Rehashes', and clear()'s. NOIO: what's allocated under it mustn't
+    /// recurse into reclaim IO that may need the table - a btree key cache
+    /// fill, on the IO path, inserts into one.
+    lock:    Locked<Noio<ByteLock>>,
     /// Items, for when to grow.
     nr:      AtomicUsize,
     hash:    PhantomData<fn() -> S>,
@@ -374,7 +376,7 @@ pub struct Cuckoo<I: CuckooItem = u64, S = SipHash13Key, const W: usize = 2, M: 
 }
 
 /// The rehash lock, held.
-type Held<'a> = ExclusiveGuard<'a, ByteLock>;
+type Held<'a> = ExclusiveGuard<'a, Noio<ByteLock>>;
 
 impl<I: CuckooItem, S: CuckooHasher, const W: usize, M: Mode> Default for Cuckoo<I, S, W, M> {
     fn default() -> Self {
