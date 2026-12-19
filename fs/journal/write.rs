@@ -1394,6 +1394,8 @@ impl JournalWrite {
         let w = self.project();
         assert!(w.data.get_mut().replace(data).is_none(), "a journal write started, holding the last one's buffer");
 
+        // NOIO whoever starts it: everything that frees memory waits on the journal
+        let _noio = MemallocFlags::noio();
         w.task.start(Spawn::Queue(&j.wq), j.fs().tasks(), move || write_task(buf, seq), write_task_done)
             .expect("a task on a workqueue: only a thread's fails");
     }

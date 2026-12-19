@@ -1668,15 +1668,30 @@ impl Journal {
         let Ok(()) = self.async_wait.wait_until(Sleep::UNINTERRUPTIBLE, || self.shutdown_quiesced().then_some(()));
     }
 
-    fn buf_prealloc<'a>(&'a self, mut g: JournalGuard<'a>) -> JournalGuard<'a> {
+    /*
+     * A bigger buffer, or one to pipeline with - the journal goes on with the
+     * one it has, failing: so never waiting for memory under NONBLOCK, which
+     * holds btree write locks, and otherwise one reclaim pass at most - under
+     * NOIO the page allocator would otherwise retry it forever.
+     */
+    fn buf_prealloc<'a>(&'a self, mut g: JournalGuard<'a>, res_flags: JournalResFlags) -> JournalGuard<'a> {
         if g.free_buf.as_ref().is_some_and(|b| b.size() >= self.lock.buf_size_want.get()) {
             return g;
         }
 
         let buf_size = self.lock.buf_size_want.get();
+        let gfp = if res_flags.contains(JournalResFlags::NONBLOCK) {
+            flags::NOWAIT | flags::NOWARN
+        } else {
+            flags::NOIO | flags::NORETRY | flags::NOWARN
+        };
 
         drop(g);
-        let new = jset_buf_alloc(buf_size, flags::NOIO);
+        // for what's under it that takes no gfp: NOWAIT's scope, NORECLAIM
+        let new = {
+            let _gfp = MemallocFlags::for_gfp(gfp);
+            jset_buf_alloc(buf_size, gfp)
+        };
         g = self.lock.lock();
 
         let Ok((buf, write)) = new else {
@@ -1735,7 +1750,7 @@ impl Journal {
             }
 
             let pins = self.pins();
-            let mut g = self.buf_prealloc(self.lock.lock());
+            let mut g = self.buf_prealloc(self.lock.lock(), flags);
 
             /*
              * Recheck after taking the lock, so we don't race with another thread

@@ -15,7 +15,7 @@ use core::borrow::Borrow;
 use core::ptr::NonNull;
 
 use crate::c;
-use crate::locking::{bytelock::ByteLock, Locked};
+use crate::locking::{bytelock::ByteLock, Locked, MemallocFlags};
 use crate::opts::opt;
 use crate::os::module::{Quiesced, ThisModule};
 use crate::util::{alloc::{flags, Alloc, AllocError, AllocGfp, Allocator, Flags}, mempool::Mempool};
@@ -172,8 +172,21 @@ pub fn none() -> BioVecs<Pages> {
 /// data update's buffer: failing as it does, with none.
 pub fn alloc(bs: u32, size: usize, gfp: Flags) -> Result<BioVecs<Pages>, Errno> {
     let mut vecs = BioVecs::<Pages>::new_in(BioAlloc::KMALLOC);
+    {
+        // the bvecs first, one an allocation: if the pages may fail, so may
+        // these, and with no reclaim - they're tiny, beside the pages
+        let _noreclaim = gfp.contains(flags::NORETRY).then(MemallocFlags::noreclaim);
+        reserve_bvecs(&mut vecs, size.div_ceil(alloc_len(bs as usize, size).max(1)))?;
+    }
     alloc_pages(&mut vecs, bs, size, gfp)?;
     Ok(vecs)
+}
+
+/// The most alloc_pages() allocates at once, of @size bytes in @bs blocks.
+fn alloc_len(bs: usize, size: usize) -> usize {
+    // in userspace all at once, which fragments nothing: one buffer, for
+    // MappedPages, which has no vmap there
+    if cfg!(kernel) { size.min(bs.max(POOL_LEN)) } else { size }
 }
 
 /// Allocates pages onto @vecs up to @size bytes, each allocation a multiple
@@ -184,9 +197,7 @@ fn alloc_pages(vecs: &mut BioVecs<Pages>, bs: u32, size: usize, gfp: Flags) -> R
 
     let mut have = vecs_len(vecs);
     while have < size {
-        // in userspace all at once, which fragments nothing: one buffer, for
-        // MappedPages, which has no vmap there
-        let b = if cfg!(kernel) { (size - have).min(bs.max(POOL_LEN)) } else { size - have };
+        let b = alloc_len(bs, size - have);
         assert!(b % bs == 0, "a bio's pages {b} bytes, not a multiple of its {bs} byte blocks");
 
         reserve_bvecs(vecs, 1)?;

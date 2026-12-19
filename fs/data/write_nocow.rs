@@ -209,7 +209,7 @@ fn nocow_write_submit<'a>(t: &TransAttempt<'_, '_>, op: &WriteArgs, st: &mut Wri
             return Ok(PassEnd::Fallback);
         }
 
-        if keys.reserve(k.k.u64s.into()).is_err() {
+        if keys.try_reserve(k.k.u64s.into()).is_err() {
             return Ok(PassEnd::Fallback);
         }
 

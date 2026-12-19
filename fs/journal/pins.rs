@@ -28,7 +28,7 @@ use crate::journal::journal::{Journal, JournalFlag};
 use crate::locking::{ExclusiveGuard, Locked, LockedBy, MemallocFlags, PercpuRwSem, SharedGuard,
     SpinLockIrq};
 use crate::os::kernel::unlikely;
-use crate::util::alloc::{init_at, AllocError, Vec};
+use crate::util::alloc::{flags, init_at, AllocError, Flags, Vec};
 use crate::util::backtrace::prt_fn_name;
 use crate::util::place::{up, FieldPath};
 use crate::util::projections::Volatile;
@@ -305,8 +305,9 @@ fn lock_pair<'b>(new: &'b PinList, new_seq: u64, old: Option<&'b PinList>, old_s
  * All of them, not just the live window: slot() masks without a range check,
  * so a stray pin for an out of window seq still lands on a valid, empty entry
  */
-fn new_entries(nr: usize) -> Result<Vec<PinList>, AllocError> {
-    let mut v = Vec::with_capacity(nr)?;
+fn new_entries(nr: usize, gfp: Flags) -> Result<Vec<PinList>, AllocError> {
+    let mut v = Vec::new();
+    v.reserve_gfp(nr, gfp)?;
     for slot in &mut v.spare_capacity_mut()[..nr] {
         let Ok(()) = unsafe { init_at(PinList::new(), slot.as_mut_ptr()) };
     }
@@ -889,7 +890,8 @@ fn resize(j: &Journal) -> Result<(), BchError> {
         return Ok(());
     }
 
-    let entries = new_entries(new_size.next_power_of_two() as usize);
+    // failing, it's low_on_pin that throttles, till the next try
+    let entries = new_entries(new_size.next_power_of_two() as usize, flags::NORETRY | flags::NOWARN);
     fs.event_inc_trace(events::journal_pin_resize, |out| prt!(out, "new size: {}", new_size));
     let mut entries = entries.map_err(|_| fs.err(Errcode::ENOMEM_journal_pin_fifo))?;
 
@@ -932,6 +934,8 @@ fn resize(j: &Journal) -> Result<(), BchError> {
  * sleep on percpu_down_write / kvmalloc.
  */
 pub(crate) fn pin_resize(j: &Journal) {
+    // on the journal's workqueue, which everything that frees memory waits on
+    let _noio = MemallocFlags::noio();
     let _ = resize(j);
 }
 
@@ -968,7 +972,7 @@ pub(crate) fn start(j: &Journal, last_seq: u64, cur_seq: u64) -> Result<(), BchE
 
     let entries = {
         let _f = MemallocFlags::nowarn();
-        new_entries(size as usize)
+        new_entries(size as usize, Flags::empty())
     };
     let entries = entries.map_err(|_| {
         fs.log().err(message!(

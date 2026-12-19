@@ -52,6 +52,14 @@ impl<const N: usize> Keylist<N> {
         self.0.reserve(u64s)
     }
 
+    /// reserve(), only if it needn't wait for memory: for one more key in a
+    /// batch that can end with the keys it has, which mustn't wait on reclaim
+    /// that may be waiting on it.
+    pub fn try_reserve(&mut self, u64s: usize) -> Result<(), AllocError> {
+        let _noreclaim = MemallocFlags::noreclaim();
+        self.0.reserve(u64s)
+    }
+
     /// A key built by @f at the top, in @room u64s of what reserve() made,
     /// added. Panics if the room wasn't reserved.
     pub fn push_with<R>(&mut self, room: usize, f: impl FnOnce(&mut DstRoomIn<BkeyI, &mut [u64]>) -> R) -> R {

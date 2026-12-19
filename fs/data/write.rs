@@ -862,7 +862,9 @@ crate::module_param! {
 }
 
 /// A batch of a write's keys, for its index update.
-pub(crate) type WriteKeys = Keylist;
+/* two of the largest extents inline, as C's inline_keys: a batch of one or
+ * two extents allocates nothing - under NOIO, nothing it can't fail */
+pub(crate) type WriteKeys = Keylist<{ 2 * BKEY_EXTENT_U64s_MAX }>;
 
 /// A write bio's io ref on its device.
 pub(crate) type DevWriteRef = DevIoRef<DevWriteRefKind>;
@@ -1394,7 +1396,7 @@ async fn write_batch<'f>(fs: &'f Fs, op: &WriteArgs, st: &mut WriteState, batch:
         let end = loop {
             /* +1 for possible cache device: */
             if usize::from(op.bits.nr_replicas()) + 1 > batch.buckets.remaining_capacity() ||
-               batch.keys.reserve(BKEY_EXTENT_U64s_MAX).is_err() {
+               batch.keys.try_reserve(BKEY_EXTENT_U64s_MAX).is_err() {
                 break BatchEnd::More(None);
             }
 

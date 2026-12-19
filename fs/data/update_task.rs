@@ -42,7 +42,8 @@ use crate::errcode::{BchError, Errcode};
 use crate::data::promote::InFlight;
 use crate::fs::Fs;
 use crate::os::bio::{Bio, Pages};
-use crate::util::alloc::Global;
+use crate::util::alloc::{flags, Global};
+use crate::locking::MemallocFlags;
 use crate::util::task::{Exclusive, MakeTask, Resume, Spawn, TaskList, TaskSlot, UninitSlot};
 use crate::util::rcu::{Detach, NothingToDetach, RcuDropMember};
 use crate::util::refcount::TryRefcount;
@@ -117,7 +118,14 @@ pub(crate) fn spawn_held<F: Future + Send>(t: &TransAttempt<'_, '_>, in_flight: 
     -> Result<Spawned<F, InFlight>, BchError>
 {
     let fs_ref = UpdateRef::Write(in_flight.write_ref());
-    Ok(Spawned { slot: alloc(t, enomem)?, on: in_flight, fs_ref })
+    // A promote is optional: where its retry may fail - under NOIO, a read
+    // reclaim may be waiting on - it fails rather than reclaim
+    let fs = t.fs();
+    let slot = t.allocate_dropping_locks_gfp(|gfp| {
+        let _noreclaim = gfp.contains(flags::NORETRY).then(MemallocFlags::noreclaim);
+        Ok(UninitSlot::new(Global)?)
+    }).map_err(|e| if e.matches(Errno::ENOMEM) { fs.err(enomem) } else { e })?;
+    Ok(Spawned { slot, on: in_flight, fs_ref })
 }
 
 /// An update's box, its update not made yet, nor its task: freed a grace

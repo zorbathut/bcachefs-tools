@@ -100,7 +100,10 @@ fn write_bio_alloc(fs: &Fs, wp: &LockedWritePoint<'_>, len: u32, opf: u32, short
         let _noio = MemallocFlags::noio();
         let size = output_available as usize;
         fs.bio_write.alloc_as::<Bio<Pages>, _, _>(pages::nr_vecs(size), opf, |b| b.init().pin_chain(|b| {
-            b.get_mut().fill(block_size, size, required as usize, flags::NOIO | flags::SKIP_ZERO)
+            // short is fine - the bounce pool has the rest of @required: so
+            // NORETRY, or under NOIO the page allocator never comes back short
+            b.get_mut().fill(block_size, size, required as usize,
+                             flags::NOIO | flags::SKIP_ZERO | flags::NORETRY | flags::NOWARN)
         }))
     }.unwrap_or_else(|e: Errno| panic!("a write's bounce pages, outside NORECLAIM: {e}"));
     short.pool  = bounce.owns().used_pool();
@@ -554,7 +557,7 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
             if !(room(&out, data) != 0 &&
                  data.len() != 0 &&
                  wp.sectors_free() != 0 &&
-                 keys.reserve(BKEY_EXTENT_U64s_MAX).is_ok()) {
+                 keys.try_reserve(BKEY_EXTENT_U64s_MAX).is_ok()) {
                 return Ok(());
             }
         }

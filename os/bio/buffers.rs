@@ -11,6 +11,7 @@ use super::{buf_nr_bvecs, Bio, BioBox, BioHead, BioInPlace, BioOwns, BioRange, B
             HasBio};
 use crate::c;
 use crate::os::kernel::PAGE_SIZE;
+use crate::locking::MemallocFlags;
 use crate::util::alloc::{flags, AlignedBox, AllocError, Flags, IoAligned};
 use crate::util::errno::Errno;
 
@@ -97,6 +98,9 @@ impl MappedPages {
     pub fn new(size: usize, gfp: Flags) -> Result<Self, Errno> {
         let gfp = gfp | flags::ZERO;
         let mut vecs = pages::alloc(PAGE_SIZE as u32, size, gfp)?;
+        // if the pages may fail, so may the rest - the bio, the vmap - and
+        // with no reclaim: they're small, beside the pages
+        let _noreclaim = gfp.contains(flags::NORETRY).then(MemallocFlags::noreclaim);
         let mut bio = BioBox::<Bio<Pages>>::new::<Errno, _>(0, 0, |at: BioInPlace| at.init())?;
         bio.as_mut().get_mut().swap_pages(&mut vecs);
 
