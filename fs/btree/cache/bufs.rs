@@ -12,18 +12,51 @@ use crate::format::BtreeNodeFirstEntry;
 use crate::fs::Fs;
 use crate::locking::{six::SixLockInitFlags, MemallocFlags};
 use crate::os::{bio::MapBuf, kernel::{account_reclaimed, is_vmalloc_addr}};
-use crate::util::alloc::{flags, kv_layout, AllocError, AllocGfp, AllocTag, Allocator, Box, Flags, Global,
-    IoAligned, KVmalloc, Vmalloc, WithFlags};
+use pin_init::Zeroable;
+use crate::util::alloc::{flags, kv_layout, Alloc, AllocError, AllocGfp, AllocTag, Allocator, Box, Flags, Global,
+    IoAligned, KVmalloc, Kmalloc, Vmalloc};
 use crate::util::maybe_rcu_alloc::{ByAddr, RcuFreeing};
 use crate::util::mempool::Mempool;
 use crate::util::vstructs::{plain_bytes, plain_bytes_mut};
 
-/// The bounce pool's elements, kvmalloc()'d as a bounce buffer is: accounted
-/// and reclaimable.
-pub type BounceBufs = WithFlags<Global>;
+/// The bounce pool's elements: accounted and reclaimable, and kmalloc()'d,
+/// never vmalloc()'d. A bounce is allocated under NOIO, and once the pool's
+/// reserve is gone its retry reclaims: once for a kmalloc(), but once a page
+/// for a vmalloc() - each a sweep of LRUs that only IO can clean, with the
+/// node reads and writes behind it waiting. Freed as a node's buffer is, by
+/// kvfree(): swap() trades elements for node buffers, which may be vmalloc()'d.
+#[derive(Clone, Copy, Zeroable)]
+pub struct BounceBufs;
 
 pub fn bounce_bufs() -> BounceBufs {
-    Global.with_flags(flags::ACCOUNT | flags::RECLAIMABLE)
+    BounceBufs
+}
+
+unsafe impl Allocator for BounceBufs {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.allocate_gfp(layout, Flags::empty())
+    }
+
+    unsafe fn deallocate(&self, p: NonNull<u8>, layout: Layout) {
+        unsafe { KVmalloc.deallocate(p, layout) }
+    }
+}
+
+unsafe impl Alloc for BounceBufs {
+    const KVFREE: bool = <KVmalloc as Alloc>::KVFREE;
+    crate::util::alloc::charges_itself!();
+}
+
+unsafe impl AllocGfp for BounceBufs {
+    fn allocate_gfp(&self, layout: Layout, gfp: Flags) -> Result<NonNull<[u8]>, AllocError> {
+        Kmalloc.allocate_gfp(layout, gfp | flags::ACCOUNT | flags::RECLAIMABLE)
+    }
+
+    unsafe fn grow_gfp(&self, _: NonNull<u8>, _: Layout, _: Layout, _: Flags) -> Result<NonNull<[u8]>, AllocError> {
+        Err(AllocError)
+    }
+
+    crate::util::alloc::charges_itself_gfp!();
 }
 
 /// The bounce pool: node sized, kvmalloc()'d as a bounce buffer is.
@@ -306,10 +339,7 @@ pub(crate) unsafe fn cached_node<'f>(_fs: &'f Fs, b: *const BtreeNode) -> &'f Bt
 /// A struct btree, made by its init(), with @gfp, on bc->nodes: every btree
 /// node is the cache's. Freed by node_mem_free().
 pub(super) fn cache_node_struct_alloc(fs: &Fs, pcpu_read_locks: bool, gfp: Flags) -> Option<&BtreeNode> {
-    let slot = {
-        let _gfp = MemallocFlags::for_gfp(gfp);
-        fs.btree.cache.nodes.get_slot().ok()?
-    };
+    let slot = fs.btree.cache.nodes.get_slot_gfp(gfp).ok()?;
 
     let flags = if pcpu_read_locks { SixLockInitFlags::pcpu } else { SixLockInitFlags::empty() };
     let b = <BtreeNode as RcuFreeing>::alloc::<Global, BchError>(BtreeNode::init(fs, slot, flags, gfp), gfp).ok()?;

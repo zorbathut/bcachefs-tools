@@ -23,6 +23,7 @@ use crate::debug::trace::events;
 use crate::errcode::{BchError, Errcode};
 use crate::format::{Btree, Level};
 use crate::fs::Fs;
+use crate::locking::retry_gfp;
 use crate::locking::six::SixHold;
 use crate::locking::six::SixLockType::{self, SIX_LOCK_intent, SIX_LOCK_read, SIX_LOCK_write};
 use crate::os::kernel::{cond_resched, local_clock, mem_available_bytes, totalram_bytes, unlikely};
@@ -200,11 +201,20 @@ impl<M> Drop for OwnedNode<M> {
 impl BtreeTrans<'_> {
     fn btree_node_cannibalize(&self, paths: &mut Paths<'_>, pcpu_read_locks: bool) -> OwnedNode {
         let fs = self.fs();
+        /*
+         * The read locks wanted first, then the other kind: percpu readers
+         * are an optimization, a node's lock works the same without (six's
+         * init), and the reserve is no one kind - an interior node, wanting
+         * them, mustn't find nothing to take while there's a leaf
+         */
+        let kinds = [pcpu_read_locks, !pcpu_read_locks];
 
         loop {
-            for i in 0..2 {
-                if let Some(got) = fs.btree_node_grab(|l| &mut l.live[i].clean, pcpu_read_locks) {
-                    return got;
+            for pcpu in kinds {
+                for i in 0..2 {
+                    if let Some(got) = fs.btree_node_grab(|l| &mut l.live[i].clean, pcpu) {
+                        return got;
+                    }
                 }
             }
 
@@ -215,10 +225,9 @@ impl BtreeTrans<'_> {
              * under bc->lock, or waited on with it write locked: the write's
              * completion takes both.
              */
-            let dirty = (0..2).find_map(|i| {
+            let dirty = kinds.into_iter().flat_map(|pcpu| (0..2).map(move |i| (pcpu, i))).find_map(|(pcpu, i)| {
                 let mut lists = fs.btree.cache.lock.lock();
-                fs.btree_node_reclaim_first(&mut lists, |l| &mut l.live[i].dirty, pcpu_read_locks,
-                                            ReclaimFlags::ALLOW_DIRTY)
+                fs.btree_node_reclaim_first(&mut lists, |l| &mut l.live[i].dirty, pcpu, ReclaimFlags::ALLOW_DIRTY)
             });
             if let Some((b, held)) = dirty {
                 if b.flags.dirty(Relaxed) {
@@ -233,7 +242,7 @@ impl BtreeTrans<'_> {
             }
 
             /*
-             * Rare case: all matching-type nodes were intent-locked.
+             * Rare case: all nodes were intent-locked.
              * Just busy-wait.
              */
             crate::warn_once!(true, fs, "btree cache cannibalize failed");
@@ -242,6 +251,15 @@ impl BtreeTrans<'_> {
     }
 
     pub(crate) fn btree_node_mem_alloc(&self, paths: &mut Paths<'_>, pcpu_read_locks: bool)
+        -> Result<OwnedNode, BchError>
+    {
+        self.btree_node_mem_alloc_in(paths, pcpu_read_locks, true)
+    }
+
+    /// btree_node_mem_alloc(), but for what can do without - a prefetch - if
+    /// not @may_wait: what memory's there without reclaim, the locks kept, and
+    /// no cannibalizing for it.
+    fn btree_node_mem_alloc_in(&self, paths: &mut Paths<'_>, pcpu_read_locks: bool, may_wait: bool)
         -> Result<OwnedNode, BchError>
     {
         let fs = self.fs();
@@ -267,13 +285,21 @@ impl BtreeTrans<'_> {
                 }
             }
 
+            /*
+             * Holding the cannibalize lock, the cache serves itself once
+             * NOWAIT fails, not mm: that's the lock's point, and under NOIO mm
+             * may not come back at all. Otherwise mm is tried, but under NOIO
+             * may give up: cannibalize is what's behind it.
+             */
+            let self_reclaim = bc.alloc_lock.is_current();
+            let reclaim = may_wait && !self_reclaim;
             'err: {
                 let mut bufs = NodeBufs::new(fs);
                 let buf_start = local_clock();
-                let got = bufs.alloc(fs, flags::NOWAIT, true).is_ok() || {
+                let got = bufs.alloc(fs, flags::NOWAIT, true).is_ok() || (reclaim && {
                     self.unlock_keep_cannibalize(paths, crate::ret_ip!());
-                    bufs.alloc(fs, flags::NOWARN, true).is_ok()
-                };
+                    bufs.alloc(fs, flags::NOWARN | retry_gfp(), true).is_ok()
+                });
                 fs.time(TimeStat::btree_node_buf_alloc).update(buf_start);
                 if !got {
                     bufs.free();
@@ -284,10 +310,10 @@ impl BtreeTrans<'_> {
                                                pcpu_read_locks);
                 let n = freed
                     .or_else(|| OwnedNode::alloc(fs, pcpu_read_locks, flags::NOWAIT))
-                    .or_else(|| {
+                    .or_else(|| reclaim.then(|| {
                         self.unlock_keep_cannibalize(paths, crate::ret_ip!());
-                        OwnedNode::alloc(fs, pcpu_read_locks, Flags::empty())
-                    });
+                        OwnedNode::alloc(fs, pcpu_read_locks, retry_gfp())
+                    }).flatten());
                 let Some(n) = n else {
                     bufs.free();
                     break 'err;
@@ -297,7 +323,7 @@ impl BtreeTrans<'_> {
             }
 
             /* Try to cannibalize another cached btree node: */
-            if bc.alloc_lock.is_current() {
+            if may_wait && self_reclaim {
                 let n = self.btree_node_cannibalize(paths, pcpu_read_locks);
                 fs.event_inc_trace(events::btree_cache_cannibalize, |out| prt!(out, "{}", self.fn_name()));
                 break 'got_mem (n, None);
@@ -376,9 +402,10 @@ impl BtreeTrans<'_> {
             self.path_relock(paths, p)?;
         }
 
-        let mut n = match self.btree_node_mem_alloc(paths, level != Level::LEAF) {
+        // a prefetch (!@sync) does without: no reclaim, no restart for it
+        let mut n = match self.btree_node_mem_alloc_in(paths, level != Level::LEAF, sync) {
             Err(e) if e.matches(Errno::ENOMEM) => {
-                let Some(p) = path else { return Err(e) };
+                let Some(p) = path.filter(|_| sync) else { return Err(e) };
 
                 self.set_memory_allocation_failure(true);
 

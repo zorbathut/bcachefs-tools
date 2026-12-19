@@ -152,13 +152,28 @@ impl<'t> InteriorUpdate<'t> {
 
                 req.wait = AllocWait::Sync(None);
                 let mut low_mem = e.matches(Errcode::ENOMEM_btree_node_mem_alloc);
+                /*
+                 * Low on memory, the update reserves under the cannibalize
+                 * lock, all of it at once - what a pass without it got goes
+                 * back first: held through the wait, it's nodes the lock's
+                 * holder can't have.
+                 */
+                if low_mem {
+                    self.reserve_put();
+                }
 
                 loop {
                     let seen = fs.btree.cache.alloc_wait.snapshot();
                     match self.reserve_get(paths, nr_nodes, &mut req, low_mem) {
                         // low on memory: cannibalize - again, if a sleep in the allocator dropped the lock
-                        Err(e) if e.matches(Errcode::ENOMEM_btree_node_mem_alloc) => low_mem = true,
+                        Err(e) if e.matches(Errcode::ENOMEM_btree_node_mem_alloc) => {
+                            if !low_mem {
+                                self.reserve_put();
+                            }
+                            low_mem = true;
+                        }
                         Err(e) if e.matches(Errcode::btree_cache_cannibalize_lock_blocked) => {
+                            self.reserve_put();
                             trans.unlock_from(paths, crate::ret_ip!());
                             let Ok(()) = fs.btree.cache.alloc_wait.wait(seen, Sleep::UNINTERRUPTIBLE);
                         }
