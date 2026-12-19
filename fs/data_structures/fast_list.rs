@@ -33,7 +33,7 @@ use crate::data_structures::{array_vec::ArrayVec, genradix::{self, SharedGenRadi
 use crate::util::errno::Errno;
 use crate::locking::Published;
 use crate::os::percpu::{IrqGuard, PerCpu};
-use crate::util::{alloc::AllocError, maybe_rcu_alloc::RcuFreeing, place::{Contained, Placed},
+use crate::util::{alloc::{AllocError, Flags}, maybe_rcu_alloc::RcuFreeing, place::{Contained, Placed},
     rcu::{Detach, DetachMember, FreeAnytime, ReadGuard, RcuPtr, RcuPtrWriter}};
 use crate::warn_on;
 use cstruct_macros::{MaybeZeroable, NonZeroWord};
@@ -134,9 +134,9 @@ impl<T> FastList<T> {
     }
 
     /// A new slot from the IDA, its radix node allocated.
-    fn alloc_idx(&self) -> Option<u32> {
-        let idx = self.slots_allocated.alloc_range(1, i32::MAX as u32).ok()?;
-        if self.items.prealloc(idx as usize).is_err() {
+    fn alloc_idx(&self, gfp: Flags) -> Option<u32> {
+        let idx = self.slots_allocated.alloc_range_gfp(1, i32::MAX as u32, gfp).ok()?;
+        if self.items.prealloc_gfp(idx as usize, gfp).is_err() {
             self.free_slots([idx]);
             return None;
         }
@@ -146,15 +146,20 @@ impl<T> FastList<T> {
     /// A slot for an item to be set later, its allocation failing now if it's
     /// to fail - as the caller's memalloc scope allows.
     pub fn get_slot(&self) -> Result<Slot<'_, T>, AllocError> {
-        Ok(Slot { list: self, idx: self.get_idx()? })
+        self.get_slot_gfp(Flags::empty())
     }
 
-    fn get_idx(&self) -> Result<u32, AllocError> {
+    /// get_slot(), what it allocates allocated with @gfp.
+    pub fn get_slot_gfp(&self, gfp: Flags) -> Result<Slot<'_, T>, AllocError> {
+        Ok(Slot { list: self, idx: self.get_idx(gfp)? })
+    }
+
+    fn get_idx(&self, gfp: Flags) -> Result<u32, AllocError> {
         if let Some(idx) = self.with_cache(|lp| lp.pop()) {
             return Ok(idx);
         }
 
-        let mut got: ArrayVec<u32, BATCH> = iter::from_fn(|| self.alloc_idx()).take(BATCH).collect();
+        let mut got: ArrayVec<u32, BATCH> = iter::from_fn(|| self.alloc_idx(gfp)).take(BATCH).collect();
         let idx = self.with_cache(|lp| {
             let fit = got.len().min(lp.remaining_capacity());
             lp.extend(got.drain(got.len() - fit..));
@@ -297,8 +302,20 @@ impl<T, A> Placed<Listed<T>, A> {
         Self: Contained<Parent = T>,
         T: RcuFreeing,
     {
+        unsafe { self.list_gfp(list, Flags::empty()) }
+    }
+
+    /// list(), its slot allocated with @gfp.
+    ///
+    /// # Safety
+    /// As list()'s.
+    pub unsafe fn list_gfp(&self, list: &FastList<T>, gfp: Flags) -> Result<(), AllocError>
+    where
+        Self: Contained<Parent = T>,
+        T: RcuFreeing,
+    {
         assert!(!self.is_listed(), "listing an item already on a list");
-        self.reserve(list.get_slot()?);
+        self.reserve(list.get_slot_gfp(gfp)?);
         self.publish();
         Ok(())
     }

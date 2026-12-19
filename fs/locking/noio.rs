@@ -27,7 +27,7 @@ use crate::locking::{AsLocked, Exclusive, ExclusiveGuard, Locked, Mutex, PercpuR
 use crate::os::lockdep::LockClass;
 use crate::util::alloc::{flags, Flags};
 
-pub use crate::os::sched::{memalloc_flags_restore, memalloc_flags_save, PF_MEMALLOC_NOIO, PF_MEMALLOC_NORECLAIM,
+pub use crate::os::sched::{memalloc_flags, memalloc_flags_restore, memalloc_flags_save, PF_MEMALLOC_NOIO, PF_MEMALLOC_NORECLAIM,
                            PF_MEMALLOC_NOWARN};
 
 /// A PF_MEMALLOC_* scope, until it's dropped. NOIO: allocations may not
@@ -78,6 +78,21 @@ impl MemallocFlags {
 impl Drop for MemallocFlags {
     fn drop(&mut self) {
         memalloc_flags_restore(self.flags, self.was)
+    }
+}
+
+/// The gfp for a retry, after a try that wasn't let wait has failed: in a
+/// NOIO scope NORETRY, for one reclaim pass and then failure. NOIO reclaim
+/// can't write anything out and the OOM killer won't run for it, so an
+/// allocation the page allocator isn't allowed to fail waits for memory
+/// something else frees - and where the caller's progress is what frees it,
+/// nothing will. Only for a caller that has somewhere to go on failure (a
+/// reserve, or a wait for what it holds back) - one with nowhere ignores it.
+pub fn retry_gfp() -> Flags {
+    if memalloc_flags() & PF_MEMALLOC_NOIO != 0 {
+        flags::NORETRY | flags::NOWARN
+    } else {
+        Flags::empty()
     }
 }
 

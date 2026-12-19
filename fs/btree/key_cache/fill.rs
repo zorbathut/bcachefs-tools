@@ -33,7 +33,7 @@ impl BtreeTrans<'_> {
     {
         let fs = self.fs();
 
-        let new_k = match t.allocate_dropping_locks_in(paths, || {
+        let new_k = match t.allocate_dropping_locks_in(paths, |_| {
             key_buf(key_u64s).ok_or(BchError::from(Errcode::ENOMEM_btree_key_cache_fill))
         }) {
             Ok(new_k) => new_k,
@@ -136,9 +136,9 @@ impl BtreeTrans<'_> {
             self.key_cache_key_grow(t, paths, ck_path, ck, key_u64s)?;
         }
 
-        t.allocate_dropping_locks_in(paths, || bc.bkey_cached_keys_add(ck))?;
+        t.allocate_dropping_locks_in(paths, |_| bc.bkey_cached_keys_add(ck))?;
         /* not grown, it may still fit - or an eviction makes room, below */
-        match t.allocate_dropping_locks_in(paths, || {
+        match t.allocate_dropping_locks_in(paths, |_| {
             bc.table.make_room().map_err(|_| BchError::from(Errcode::ENOMEM_btree_key_cache_insert))
         }) {
             Err(e) if e.matches(Errcode::ENOMEM_btree_key_cache_insert) => {}

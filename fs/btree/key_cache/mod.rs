@@ -445,7 +445,7 @@ impl<'a, const PCPU: bool> NewEntry<'a, PCPU> {
     {
         let enomem = || BchError::from(Errcode::ENOMEM_btree_key_cache_create);
 
-        t.allocate_dropping_locks_in(paths, || {
+        t.allocate_dropping_locks_in(paths, |_| {
             let (ck, held) = match pending.alloc().map_err(|_| enomem())? {
                 Allocated::Made(ck, held) => (ck, held),
                 Allocated::Uninit(m) => {

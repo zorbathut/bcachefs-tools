@@ -50,8 +50,8 @@ pub use lock::{AsLocked, AsLockedBy, Excludes, Exclusive, ExclusiveGuard, Held, 
               SixIntent, SixRead, SixWrite, SixWriteIntent, Unlock};
 pub use lock::{Alone, Guard, HoldsRef, Mut, Ref};
 pub use publish::{Publish, Published, Unpublished};
-pub use noio::{Memalloc, MemallocFlags, MutexNoio, Noio, PercpuRwsemNoio};
-pub use noio::{memalloc_flags_restore, memalloc_flags_save, PF_MEMALLOC_NOIO, PF_MEMALLOC_NORECLAIM,
+pub use noio::{retry_gfp, Memalloc, MemallocFlags, MutexNoio, Noio, PercpuRwsemNoio};
+pub use noio::{memalloc_flags, memalloc_flags_restore, memalloc_flags_save, PF_MEMALLOC_NOIO, PF_MEMALLOC_NORECLAIM,
                       PF_MEMALLOC_NOWARN};
 pub use seqlock::SeqLock;
 pub use seqmutex::SeqMutexSeq;

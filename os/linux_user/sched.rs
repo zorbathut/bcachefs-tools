@@ -88,6 +88,10 @@ pub fn need_resched() -> bool {
 }
 
 /// No memalloc scope: std's allocator takes none.
+pub fn memalloc_flags() -> u32 {
+    0
+}
+
 pub fn memalloc_flags_save(_flags: u32) -> u32 {
     0
 }

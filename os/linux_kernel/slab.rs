@@ -7,7 +7,7 @@
 use crate::c;
 use crate::os::alloc_tag::{charged, AllocTag};
 use crate::os::module::Quiesced;
-use crate::util::alloc::{flags, Alloc, AllocError, Allocator, Flags};
+use crate::util::alloc::{flags, Alloc, AllocError, AllocGfp, Allocator, Flags};
 use crate::os::super_block::SuperBlock;
 use core::alloc::Layout;
 use core::ffi::CStr;
@@ -81,13 +81,12 @@ impl<T> KmemCache<T> {
     }
 
     /// The Allocator's: @layout, if it's within T's.
-    fn alloc(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    fn alloc(&self, layout: Layout, gfp: Flags) -> Result<NonNull<[u8]>, AllocError> {
         let t = Layout::new::<T>();
         if layout.size() > t.size() || layout.align() > t.align() {
             return Err(AllocError);
         }
 
-        let gfp = if zeroed { flags::ZERO } else { Flags::empty() };
         let gfp = crate::util::alloc::current_gfp_context_raw(gfp.raw());
         #[cfg(CONFIG_BCACHEFS_DEBUG)]
         {
@@ -105,11 +104,11 @@ impl<T> KmemCache<T> {
 /// An allocator of a @T's memory: of no more than its layout.
 unsafe impl<T> Allocator for KmemCache<T> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.alloc(layout, false)
+        self.alloc(layout, Flags::empty())
     }
 
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.alloc(layout, true)
+        self.alloc(layout, flags::ZERO)
     }
 
     unsafe fn deallocate(&self, p: NonNull<u8>, _: Layout) {
@@ -120,4 +119,17 @@ unsafe impl<T> Allocator for KmemCache<T> {
 /// Charging T, whatever it's asked to charge: it allocates nothing else.
 unsafe impl<T> Alloc for KmemCache<T> {
     crate::util::alloc::charges_itself!();
+}
+
+/// Its allocations never grow: an object is all of T.
+unsafe impl<T> AllocGfp for KmemCache<T> {
+    fn allocate_gfp(&self, layout: Layout, gfp: Flags) -> Result<NonNull<[u8]>, AllocError> {
+        self.alloc(layout, gfp)
+    }
+
+    unsafe fn grow_gfp(&self, _: NonNull<u8>, _: Layout, _: Layout, _: Flags) -> Result<NonNull<[u8]>, AllocError> {
+        Err(AllocError)
+    }
+
+    crate::util::alloc::charges_itself_gfp!();
 }

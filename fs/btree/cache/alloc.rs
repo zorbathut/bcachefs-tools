@@ -335,7 +335,7 @@ impl BtreeTrans<'_> {
          * bc->lock, where it can't block: made here, with our locks dropped
          * if it has to block.
          */
-        let _ = self.allocate_dropping_locks_norelock(paths, || bc.table.make_room().ok());
+        let _ = self.allocate_dropping_locks_norelock(paths, |_| bc.table.make_room().ok());
 
         if let Err(e) = self.relock_from(paths) {
             n.to_freelist(fs);

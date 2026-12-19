@@ -3,7 +3,7 @@
 //! The kernel's slab cache of @T's, in userspace: which has no slab caches,
 //! its @T's plain allocations.
 
-use crate::util::alloc::{kfree, Alloc, AllocError, Allocator, Kmalloc};
+use crate::util::alloc::{flags, kfree, Alloc, AllocError, AllocGfp, Allocator, Flags, Kmalloc};
 use core::alloc::Layout;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -22,23 +22,23 @@ impl<T> KmemCache<T> {
     }
 
     /// The Allocator's: @layout, if it's within T's.
-    fn alloc(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+    fn alloc(&self, layout: Layout, gfp: Flags) -> Result<NonNull<[u8]>, AllocError> {
         let t = Layout::new::<T>();
         if layout.size() > t.size() || layout.align() > t.align() {
             return Err(AllocError);
         }
-        if zeroed { Kmalloc.allocate_zeroed(t) } else { Kmalloc.allocate(t) }
+        Kmalloc.allocate_gfp(t, gfp)
     }
 }
 
 /// An allocator of a @T's memory: of no more than its layout.
 unsafe impl<T> Allocator for KmemCache<T> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.alloc(layout, false)
+        self.alloc(layout, Flags::empty())
     }
 
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.alloc(layout, true)
+        self.alloc(layout, flags::ZERO)
     }
 
     unsafe fn deallocate(&self, p: NonNull<u8>, _: Layout) {
@@ -48,4 +48,16 @@ unsafe impl<T> Allocator for KmemCache<T> {
 
 unsafe impl<T> Alloc for KmemCache<T> {
     crate::util::alloc::charges_itself!();
+}
+
+unsafe impl<T> AllocGfp for KmemCache<T> {
+    fn allocate_gfp(&self, layout: Layout, gfp: Flags) -> Result<NonNull<[u8]>, AllocError> {
+        self.alloc(layout, gfp)
+    }
+
+    unsafe fn grow_gfp(&self, _: NonNull<u8>, _: Layout, _: Layout, _: Flags) -> Result<NonNull<[u8]>, AllocError> {
+        Err(AllocError)
+    }
+
+    crate::util::alloc::charges_itself_gfp!();
 }

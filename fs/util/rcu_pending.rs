@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 use crate::c::{self, rcu_head};
 use crate::data_structures::genradix::NewNode;
 use crate::util::errno::Errno;
-use crate::locking::{Locked, SpinLockIrq};
+use crate::locking::{retry_gfp, Locked, SpinLockIrq};
 use crate::os::percpu::{free_percpu, CpuShared, PerCpu, PerCpuRef};
 use crate::os::rcu::NUM_ACTIVE_POLL_OLDSTATE;
 use crate::os::workqueue::{Queue, RawWork};
@@ -551,7 +551,8 @@ impl<T: RcuRealloc, A: Alloc, D: Deref<Target = Srcu>> RcuPending<T, A, D> {
                      */
                     if may_sleep {
                         lock = None;
-                        may_sleep = node.alloc().is_ok();
+                        // failing, the list takes it: under NOIO, don't wait
+                        may_sleep = node.alloc_gfp(retry_gfp()).is_ok();
                         continue 'retry;
                     }
                 }
@@ -617,6 +618,15 @@ impl<T: RcuRealloc, A: Alloc, D: Deref<Target = Srcu>> RcuPending<T, A, D> {
     /// from A, else one claimed from any CPU.
     pub fn alloc(&self) -> Result<Allocated<'_, T, A, D>, AllocError> {
         self.alloc_from(|a| a.allocate_tagged(Layout::new::<T>(), AllocTag::of::<T>()))
+    }
+
+    /// alloc(), its fresh memory allocated with @gfp: for a caller with a
+    /// fallback of its own when that fails.
+    pub fn alloc_gfp(&self, gfp: Flags) -> Result<Allocated<'_, T, A, D>, AllocError>
+    where
+        A: AllocGfp,
+    {
+        self.alloc_from(|a| a.allocate_gfp_tagged(Layout::new::<T>(), gfp, AllocTag::of::<T>()))
     }
 
     /// alloc(), its fresh memory @fresh's.

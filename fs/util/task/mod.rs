@@ -120,7 +120,9 @@ use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use core::task::{Context, ContextBuilder, Poll, Waker};
 use crate::data_structures::{fast_list::Listed, llist::LlistNode};
+use crate::locking::MemallocFlags;
 use crate::os::kthread::KthreadRef;
+use crate::os::sched::{memalloc_flags, PF_MEMALLOC_NOIO};
 use crate::os::workqueue::{run_raw, Queue, WorkAt};
 use crate::util::errno::Errno;
 use crate::util::{alloc::init_at, place::Placed};
@@ -380,6 +382,16 @@ pub struct Header {
     thread:    Option<KthreadRef>,
     #[init(Cell::new(false))]
     started:   Cell<bool>,
+    /*
+     * Spawned under PF_MEMALLOC_NOIO: every poll is, wherever it runs - a
+     * write's continuation, or a job of a NOIO caller's, that reclaim may be
+     * waiting on mustn't recurse into reclaim IO on a later poll, on another
+     * thread. Not one on a kthread of its own, though: that's a fresh
+     * context, as kthread_create()'s is - a long lived thread started from
+     * under a NOIO lock isn't on that caller's behalf
+     */
+    #[init(memalloc_flags() & PF_MEMALLOC_NOIO != 0)]
+    noio:      bool,
     /* the executor's done with its memory: set by finish(), read by its drop */
     finished:  AtomicBool,
     #[pin]
@@ -643,6 +655,7 @@ impl TaskRef {
         let never_moves = header.thread.is_some();
         let mut polled = Polled { task: self, parks_on: None };
         let mut cx = ContextBuilder::from_waker(Waker::noop()).ext(&mut polled).build();
+        let _noio = (header.noio && !never_moves).then(MemallocFlags::noio);
 
         loop {
             if unsafe { (header.vtable.poll)(self.0, &mut cx) }.is_ready() {

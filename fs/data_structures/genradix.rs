@@ -130,11 +130,16 @@ impl<T: Entry> NewNode<T> {
 
     /// What's been taken, allocated again.
     pub fn alloc(&mut self) -> Result<(), AllocError> {
+        self.alloc_gfp(Flags::empty())
+    }
+
+    /// alloc(), with @gfp.
+    pub fn alloc_gfp(&mut self, gfp: Flags) -> Result<(), AllocError> {
         if self.interior.is_none() {
-            self.interior = Some(alloc_node(Flags::empty())?);
+            self.interior = Some(alloc_node(gfp)?);
         }
         if self.leaf.is_none() {
-            self.leaf = Some(alloc_node(Flags::empty())?);
+            self.leaf = Some(alloc_node(gfp)?);
         }
         Ok(())
     }
@@ -424,7 +429,13 @@ impl<T: Entry> SharedGenRadix<T> {
     /// genradix_ptr_alloc(), without the entry.
     #[inline]
     pub fn prealloc(&self, idx: usize) -> Result<(), AllocError> {
-        self.0.alloc_shared(idx, Flags::empty())
+        self.prealloc_gfp(idx, Flags::empty())
+    }
+
+    /// prealloc(), with @gfp.
+    #[inline]
+    pub fn prealloc_gfp(&self, idx: usize, gfp: Flags) -> Result<(), AllocError> {
+        self.0.alloc_shared(idx, gfp)
     }
 
     /// Every entry below @nr allocated, zeroed, if it hasn't been - as

@@ -31,12 +31,12 @@ use crate::journal::journal::JournalFlag;
 use crate::journal::validate::journal_entry_to_text;
 use crate::locking::seqmutex::Seqmutex;
 use crate::locking::six::SixLockWaiter;
-use crate::locking::{Locked, MemallocFlags, Mutex};
+use crate::locking::{memalloc_flags, retry_gfp, Locked, MemallocFlags, Mutex, PF_MEMALLOC_NOIO};
 use crate::os::kernel::{cond_resched, local_clock, prefetch, time_after64, LiveThread, SetOnce};
 use crate::os::percpu::{Counters, CpuGuard, PerCpu};
 use crate::os::sched;
 use crate::types::bits_to_longs;
-use crate::util::alloc::{charges_itself, init_at, Alloc, AllocError, Allocator, Global, Vec};
+use crate::util::alloc::{charges_itself, flags, init_at, Alloc, AllocError, Allocator, Flags, Global, Vec};
 #[cfg(CONFIG_BCACHEFS_DEBUG)]
 use crate::util::backtrace::prt_backtrace;
 use crate::util::backtrace::{prt_symbol, prt_thread_backtrace};
@@ -784,8 +784,10 @@ impl<'f> TransGuard<'f> {
             if max_mem != 0 {
                 let expected_mem_bytes = max_mem.next_power_of_two();
 
-                let _nowarn = MemallocFlags::nowarn();
-                let _ = t.mem_with(|m| m.reserve(expected_mem_bytes as usize));
+                // ahead of need: begin grows it if this fails - and under
+                // NOIO, where reclaim can't write back, without reclaim
+                let gfp = if memalloc_flags() & PF_MEMALLOC_NOIO != 0 { flags::NOWAIT } else { flags::NORETRY };
+                let _ = t.mem_with(|m| m.reserve(expected_mem_bytes as usize, gfp | flags::NOWARN));
             }
         }
 
@@ -983,10 +985,10 @@ impl TransMem {
         NonNull::from(&mut self.buf[start..][..len])
     }
 
-    /// Room for @bytes in all - the first buffer, or begin's: what's there is
-    /// kept if it can't be had.
-    fn reserve(&mut self, bytes: usize) -> Result<(), AllocError> {
-        self.buf.reserve((bytes / size_of::<u64>()).saturating_sub(self.buf.len()))
+    /// Room for @bytes in all - the first buffer, or begin's - allocated with
+    /// @gfp: what's there is kept if it can't be had.
+    fn reserve(&mut self, bytes: usize, gfp: Flags) -> Result<(), AllocError> {
+        self.buf.reserve_gfp((bytes / size_of::<u64>()).saturating_sub(self.buf.len()), gfp)
     }
 
     /// A mempool element, in place of what it had, which is freed.
@@ -1028,17 +1030,20 @@ pub(crate) fn kmalloc_trace_to_text(out: &mut Printbuf, trace: &[TransKmallocTra
 
 impl BtreeTrans<'_> {
     /// @alloc in a NORECLAIM scope, and if it fails, again with the transaction
-    /// unlocked - and left unlocked: allocate_dropping_locks_norelock().
-    pub(crate) fn allocate_dropping_locks_norelock<T>(&self, paths: &mut Paths<'_>, mut alloc: impl FnMut() -> Option<T>)
+    /// unlocked - and left unlocked: allocate_dropping_locks_norelock(). @alloc
+    /// is given each try's gfp: the second's is retry_gfp(), for a caller with
+    /// a reserve to fall back to.
+    pub(crate) fn allocate_dropping_locks_norelock<T>(&self, paths: &mut Paths<'_>,
+                                                      mut alloc: impl FnMut(Flags) -> Option<T>)
         -> Option<T>
     {
         let first = {
             let _noreclaim = MemallocFlags::noreclaim();
-            alloc()
+            alloc(flags::NOWAIT | flags::NOWARN)
         };
         first.or_else(|| {
             self.unlock_from(paths, crate::ret_ip!());
-            alloc()
+            alloc(retry_gfp())
         })
     }
 
@@ -1239,8 +1244,8 @@ impl BtreeTrans<'_> {
         let new_bytes = self.mem_with(|m| m.realloc_bytes_required);
         ebug_assert!(new_bytes <= BTREE_TRANS_MEM_MAX);
 
-        let reserved = self.allocate_dropping_locks_norelock(paths, || {
-            self.mem_with(|m| m.reserve(new_bytes as usize)).ok()
+        let reserved = self.allocate_dropping_locks_norelock(paths, |gfp| {
+            self.mem_with(|m| m.reserve(new_bytes as usize, gfp)).ok()
         });
         if reserved.is_none() {
             let p = self.fs().btree.trans.malloc_pool.alloc_raw().expect("transaction memory, its locks dropped");

@@ -160,13 +160,29 @@ impl<H, T, L: LenUint> DstArray<H, T, L> {
         Self::alloc_gfp(nr, head, flags::NOFAIL).expect("a DstArray past isize::MAX bytes, or its count")
     }
 
-    fn alloc_gfp(nr: usize, head: H, gfp: Flags) -> Result<ThinBox<Self>, AllocError>
+    /// alloc(), with @gfp.
+    pub fn alloc_gfp(nr: usize, head: H, gfp: Flags) -> Result<ThinBox<Self>, AllocError>
     where
         T: FromZeros,
     {
         let (layout, offset) = Self::layout::<Global>(nr)?;
         let given = Global.allocate_gfp_tagged(layout, gfp | flags::ZERO, AllocTag::of::<Self>())?;
         Ok(Self::place(head, nr, given, offset, Global))
+    }
+
+    /// One of @nr, as alloc_gfp(), @old's first @keep elements moved into it,
+    /// the rest zero; @old stays its owner's, as realloc_in()'s.
+    ///
+    /// # Safety
+    /// As realloc_in()'s.
+    pub unsafe fn realloc_gfp(old: &Self, keep: usize, nr: usize, head: H, gfp: Flags)
+        -> Result<ThinBox<Self>, AllocError>
+    where
+        T: FromZeros,
+    {
+        let mut new = Self::alloc_gfp(nr, head, gfp)?;
+        unsafe { ptr::copy_nonoverlapping(old.elems.as_ptr(), new.elems.as_mut_ptr(), keep) };
+        Ok(new)
     }
 
     /// alloc(), of room for @nr from @a, before it - its count the room @a

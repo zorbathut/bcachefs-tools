@@ -46,7 +46,7 @@ use core::sync::atomic::{fence, AtomicPtr, Ordering};
 use crate::c::rcu_head;
 use crate::data_structures::dst_array::DstArray;
 use crate::os::workqueue::RawWork;
-use crate::util::alloc::{init_at, AllocError};
+use crate::util::alloc::{init_at, AllocError, Flags};
 use crate::util::maybe_rcu_alloc::RcuFreeing;
 use crate::locking::{Publish, Published};
 use crate::util::projections::Volatile;
@@ -474,6 +474,14 @@ impl<T: Sync, H: Sync> RcuArray<T, H> {
         T: FromZeros,
     {
         RcuArrayBuf::<T, H>::alloc(nr, RcuArrayHead::new(h))
+    }
+
+    /// alloc(), with @gfp.
+    pub fn alloc_gfp(nr: usize, h: H, gfp: Flags) -> Result<RcuArrayBox<T, H>, AllocError>
+    where
+        T: FromZeros,
+    {
+        RcuArrayBuf::<T, H>::alloc_gfp(nr, RcuArrayHead::new(h), gfp)
     }
 
     /// alloc(), for what mustn't fail to allocate.

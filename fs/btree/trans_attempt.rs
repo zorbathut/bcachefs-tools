@@ -59,9 +59,9 @@ use crate::data_structures::dst_room::{DstRoomIn, Cursor};
 use crate::errcode::{BchError, Errcode};
 use crate::format::{BKEY_U64s, BTREE_MAX_DEPTH, Bkey, BkeyType, Bpos, Btree, Val};
 use crate::fs::Fs;
-use crate::locking::MemallocFlags;
+use crate::locking::{retry_gfp, MemallocFlags};
 use crate::os::kernel::unlikely;
-use crate::util::alloc::flags;
+use crate::util::alloc::{flags, Flags};
 use crate::util::futex::EventCount;
 use crate::util::vstructs::{plain_bytes_mut, ArmRef, State, Unvalidated, Validated};
 use crate::util::{Printbuf, ToText};
@@ -609,14 +609,23 @@ impl<'a, 't> TransAttempt<'a, 't> {
     /// What @alloc makes: tried in a NORECLAIM scope with the locks held, and
     /// on ENOMEM again with them dropped. @alloc names its ENOMEM, thrown if
     /// the second try fails too; any other error is returned as is.
-    pub fn allocate_dropping_locks<T>(&self, alloc: impl FnMut() -> Result<T, BchError>)
+    pub fn allocate_dropping_locks<T>(&self, mut alloc: impl FnMut() -> Result<T, BchError>)
+        -> Result<T, BchError>
+    {
+        self.allocate_dropping(&mut (), |_| alloc(), |()| self.unlock(), |()| self.relock_or_nested())
+    }
+
+    /// allocate_dropping_locks(), @alloc given the gfp for each try: the
+    /// second's is retry_gfp(), for a caller with somewhere to fall back to.
+    pub fn allocate_dropping_locks_gfp<T>(&self, alloc: impl FnMut(Flags) -> Result<T, BchError>)
         -> Result<T, BchError>
     {
         self.allocate_dropping(&mut (), alloc, |()| self.unlock(), |()| self.relock_or_nested())
     }
 
+    /// allocate_dropping_locks_gfp(), with the paths given.
     pub(in crate::btree) fn allocate_dropping_locks_in<T>(&self, paths: &mut Paths<'_>,
-                                                          alloc: impl FnMut() -> Result<T, BchError>)
+                                                          alloc: impl FnMut(Flags) -> Result<T, BchError>)
         -> Result<T, BchError>
     {
         self.allocate_dropping(paths, alloc, |paths| self.trans.unlock_from(paths, crate::ret_ip!()),
@@ -625,29 +634,30 @@ impl<'a, 't> TransAttempt<'a, 't> {
 
     /// allocate_dropping_locks(), for what can take a while to get - megabytes:
     /// the second try lets go of SRCU too, unlock_long().
-    pub fn allocate_dropping_locks_big<T>(&self, alloc: impl FnMut() -> Result<T, BchError>)
+    pub fn allocate_dropping_locks_big<T>(&self, mut alloc: impl FnMut() -> Result<T, BchError>)
         -> Result<T, BchError>
     {
-        self.allocate_dropping(&mut (), alloc, |()| self.trans.unlock_long(), |()| self.relock_or_nested())
+        self.allocate_dropping(&mut (), |_| alloc(), |()| self.trans.unlock_long(), |()| self.relock_or_nested())
     }
 
     /// @locks is what @unlock and @relock work through: the caller's borrow of
     /// the path table, or nothing, for ones that borrow it themselves - only
     /// once the first try fails.
-    fn allocate_dropping<T, L>(&self, locks: &mut L, mut alloc: impl FnMut() -> Result<T, BchError>,
+    fn allocate_dropping<T, L>(&self, locks: &mut L, mut alloc: impl FnMut(Flags) -> Result<T, BchError>,
                                unlock: impl FnOnce(&mut L), relock: impl FnOnce(&mut L) -> Result<(), BchError>)
         -> Result<T, BchError>
     {
         let first = {
-            let _nowait = MemallocFlags::for_gfp(flags::NOWAIT | flags::NOWARN);
-            alloc()
+            let gfp = flags::NOWAIT | flags::NOWARN;
+            let _nowait = MemallocFlags::for_gfp(gfp);
+            alloc(gfp)
         };
         match first {
             Err(e) if e.matches(Errno::ENOMEM) => {}
             r => return r,
         }
         unlock(locks);
-        let v = alloc();
+        let v = alloc(retry_gfp());
         relock(locks)?;
         v.map_err(|e| if e.matches(Errno::ENOMEM) { self.fs().err(e) } else { e })
     }

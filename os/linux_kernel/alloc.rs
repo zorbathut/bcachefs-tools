@@ -369,11 +369,12 @@ pub fn current_gfp_context(gfp: Flags) -> Flags {
 
 /// current_gfp_context(), for a gfp_t of the kernel's own - a mapping's, which
 /// the VFS hands us, or ours: NORECLAIM takes direct reclaim, and the IO and
-/// FS that mean nothing without it.
+/// FS that mean nothing without it, and adds NOWARN, as GFP_NOWAIT has - its
+/// failures are expected, and handled.
 pub fn current_gfp_context_raw(gfp: c::gfp_t) -> c::gfp_t {
     let (noreclaim, nowarn) = memalloc_scope();
     let gfp = if noreclaim { gfp & !GFP_DIRECT } else { gfp };
-    if nowarn { gfp | c::__GFP_NOWARN } else { gfp }
+    if noreclaim || nowarn { gfp | c::__GFP_NOWARN } else { gfp }
 }
 
 /// A plain allocation's gfp_t, as the task's memalloc scope says: for C that

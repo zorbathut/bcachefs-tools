@@ -5,7 +5,8 @@ use core::ops::{Deref, DerefMut};
 use crate::data_structures::{array_vec::ArrayVec, dst_array::DstArray};
 use crate::os::blkdev::BlockDevice;
 use crate::util::errno::Errno;
-use crate::util::{alloc::{Global, Vec}, os_str::{OsStr, OsStrExt}, thin::ThinBox};
+use crate::locking::retry_gfp;
+use crate::util::{alloc::Vec, os_str::{OsStr, OsStrExt}, thin::ThinBox};
 use crate::{warn_on, warn_on_once};
 use cstruct_macros::{bitfield, BitfieldMembers, MaybeZeroable};
 use nestify::nest;
@@ -324,10 +325,13 @@ impl Printbuf {
         }
 
         let new_size = (self.capacity() + extra + 1).next_power_of_two();
+        // what doesn't fit is cut off and allocation_failure set: under NOIO,
+        // where the page allocator wouldn't fail it, it mustn't wait for memory
+        let gfp = retry_gfp();
         let new = match &self.buf {
             // what's written moved, the rest zeroed: the nul after it too
-            Some(old) => unsafe { DstArray::realloc_in(old, self.pos(), new_size, (), &Global) },
-            None      => DstArray::alloc_in(new_size, (), &Global),
+            Some(old) => unsafe { DstArray::realloc_gfp(old, self.pos(), new_size, (), gfp) },
+            None      => DstArray::alloc_gfp(new_size, (), gfp),
         };
 
         match new {

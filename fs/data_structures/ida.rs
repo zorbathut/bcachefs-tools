@@ -21,7 +21,7 @@
 
 use crate::locking::{Locked, SpinLockIrq};
 use crate::new_lock;
-use crate::util::alloc::{AllocError, Vec};
+use crate::util::alloc::{AllocError, Flags, Vec};
 use pin_init::{pin_data, pin_init, PinInit, Zeroable};
 
 const B: usize = usize::BITS as usize;
@@ -263,6 +263,11 @@ impl Ida {
     /// The lowest free id in [@min, @max] - @max no more than INT_MAX, as the
     /// kernel's ida has it.
     pub fn alloc_range(&self, min: u32, max: u32) -> Result<u32, AllocError> {
+        self.alloc_range_gfp(min, max, Flags::empty())
+    }
+
+    /// alloc_range(), growing the tree with @gfp.
+    pub fn alloc_range_gfp(&self, min: u32, max: u32, gfp: Flags) -> Result<u32, AllocError> {
         let max = max.min(i32::MAX as u32);
         if min > max {
             return Err(AllocError);
@@ -281,7 +286,10 @@ impl Ida {
             };
 
             /* Initialize everything to "all free". */
-            let new_nodes = Vec::from_elem(!0usize, nodes_up_to_level(depth + 1))?;
+            let n = nodes_up_to_level(depth + 1);
+            let mut new_nodes = Vec::new();
+            new_nodes.reserve_gfp(n, gfp)?;
+            (0..n).for_each(|_| new_nodes.push_within_capacity(!0usize).ok().expect("reserved"));
 
             let unused = {
                 let mut t = self.tree.lock();
