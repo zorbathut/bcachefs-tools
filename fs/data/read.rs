@@ -112,7 +112,7 @@ use crate::util::mempool::Mempool;
 use crate::util::rcu::{read_lock, Detach, DropAnytime, DropAtomic, RcuHead, RcuMember};
 use crate::util::rcu_pending::{Pooled, RcuPool, RcuRealloc};
 use crate::util::task::{exclusive_size, requeue, waiter, MakeTask, Outlined, Resumable, Resume, ResumeAt, Spawn, TaskSlot};
-use crate::os::workqueue::Queue;
+use crate::os::workqueue::{Queue, WqFlags, Workqueue};
 use crate::util::{Nsecs, Printbuf, ToText};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use core::ops::ControlFlow;
@@ -331,10 +331,10 @@ impl<B: BioOwns> Rbio<B> {
 
 impl Rbio {
     /// On the rbio list, till it's freed - if there's room: the list's a
-    /// debugging aid.
+    /// debugging aid, not worth waiting on reclaim for.
     pub(crate) fn list(&self, fs: &Fs) {
         if !self.listed.is_listed() {
-            let _ = unsafe { self.listed.list(&fs.async_objs.rbio) };
+            let _ = unsafe { self.listed.list_gfp(&fs.async_objs.rbio, flags::NOWAIT | flags::NOWARN) };
         }
     }
 
@@ -535,9 +535,20 @@ static FRAGMENT_BIO_BVECS: Late<BvecMempool, ModuleInit> = ::pin_init::zeroed();
 
 static RETRIES: Late<RetryPool, ModuleInit> = ::pin_init::zeroed();
 
+/// Reads' continuations, after their IO and for retries: memory may be freed
+/// only by a read finishing (swap on a loop device over a file of ours), so
+/// it has a rescuer, as system_dfl hasn't - and a queue apart from writes',
+/// not behind them in one. The module's: reads come read-only too.
+static READ_WQ: Late<Workqueue, ModuleInit> = ::pin_init::zeroed();
+
+fn read_wq() -> &'static Queue {
+    &READ_WQ
+}
+
 type Pool = &'static Mempool<FragmentFut<'static, 'static>>;
 
 pub fn pools_init(m: &ThisModule) -> Result<(), BchError> {
+    READ_WQ.init(m, || Workqueue::new(c"bcachefs_read", WqFlags::MEM_RECLAIM | WqFlags::UNBOUND, 0))?;
     let size = exclusive_size::<FragmentBio<Pages>, FragmentFut<'static, 'static>, Pool>();
     FRAGMENTS.init(m, || Mempool::with_size(1, size))?;
     FRAGMENT_CLONES.init(m, || RcuPool::rcu(1))?;
@@ -548,6 +559,7 @@ pub fn pools_init(m: &ThisModule) -> Result<(), BchError> {
 }
 
 pub fn pools_exit(q: &Quiesced<'_>) {
+    READ_WQ.exit(q);
     RETRIES.exit(q);
     FRAGMENT_BIO_BVECS.exit(q);
     FRAGMENT_BVECS.exit(q);
@@ -928,7 +940,7 @@ fn resume_target(f: &Fragment<'_, '_>) -> Resume<'static> {
     let csum_type = crc.csum_type.get();
     if f.plan.narrow_crcs || matches!(f.kind, Kind::Promote(..)) ||
               crc.is_compressed() || csum_type.is_encryption() {
-        Resume::queue(Queue::system_dfl())
+        Resume::queue(read_wq())
     } else if crc.csum_type != CsumType::none {
         Resume::queue(Queue::system_highpri())
     } else {
@@ -1372,7 +1384,9 @@ fn fragment_of<'r, 'k>(t: &TransAttempt<'_, '_>, fs: &'r Fs, orig: &'r Rbio, mut
         // If @failed is set, we might be in the extended read call that allows
         // returning data to userspace that didn't pass the checksum check, so
         // userspace can get back mangled data to attempt its own recovery:
-        let mut gfp = flags::NOIO;
+        // what the page allocator won't give the bounce pool makes up: so
+        // NORETRY, or under NOIO it never gives up
+        let mut gfp = flags::NOIO | flags::NORETRY | flags::NOWARN;
         if pick.crc.csum_type != CsumType::none && !have_failures {
             gfp |= flags::SKIP_ZERO;
         }
@@ -1812,7 +1826,7 @@ async fn retry_walk(fs: &Fs, read: &Rbio, range: BioRange<'_>, at: Locate<'_>,
 
         let step = match (step, &mut f) {
             (Ok(step), Some(frag)) => {
-                let ret = fragment_io(frag, Resume::queue(Queue::system_dfl()), Some(&mut failed.io.ec_msg)).await;
+                let ret = fragment_io(frag, Resume::queue(read_wq()), Some(&mut failed.io.ec_msg)).await;
                 let f = f.take().expect("the fragment just read");
                 f.end_in_retry(failed, ret).map(|()| step)
             }
@@ -1918,7 +1932,7 @@ async fn fragment_read<'r: 'h, 'h>(mut f: Fragment<'r, 'h>) -> Result<(), BchErr
         if let Err(e) = ret {
             f.kind.read().saw_error.store(true, Relaxed);
             if should_retry(e) {
-                requeue(Queue::system_dfl()).await;
+                requeue(read_wq()).await;
             }
         }
         ret
@@ -1971,7 +1985,7 @@ pub(crate) async fn extent_task<'r>(fs: &'r Fs, f: Option<Fragment<'r, 'r>>, rea
         // started inline, in the walk's transaction: a reconstruct's retry
         // makes one of its own
         if f.plan.pick.do_ec_reconstruct {
-            requeue(Queue::system_dfl()).await;
+            requeue(read_wq()).await;
         }
         if let Err(e) = fragment_read(f).await {
             read.set_ret(Err(e));
@@ -1985,7 +1999,7 @@ pub(crate) async fn extent_task<'r>(fs: &'r Fs, f: Option<Fragment<'r, 'r>>, rea
 /// inline, @start(Spawn::Inline), till it waits on its IO.
 pub(crate) fn start_task(t: &TransAttempt<'_, '_>, reconstruct: bool, start: impl FnOnce(Spawn<'static, 'static>)) {
     if reconstruct {
-        return start(Spawn::Queue(Queue::system_dfl()));
+        return start(Spawn::Queue(read_wq()));
     }
     // submit_bio() can block for an unbounded time on a congested
     // device; flag it so the long srcu hold that results doesn't trip
@@ -2117,7 +2131,7 @@ pub async fn read(fs: &Fs, orig: &Rbio, inum: SubvolInum, flags: F) -> Result<()
             reads.get().put(own.await);
         }
     }
-    let ret = reads.wait(Resume::queue(Queue::system_dfl())).await;
+    let ret = reads.wait(Resume::queue(read_wq())).await;
     orig.done(fs);
     walked.and(ret).and(orig.ret())
 }

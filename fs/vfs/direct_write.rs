@@ -288,7 +288,7 @@ async fn dio_write_loop<P: UserPage>(d: &mut Dio<P>, write_ref: &WriteRef, end: 
         task_io_account_write(d.wbio.range().len() as usize);
 
         let written = write(op, &mut res, WriteBio::Bio(&mut d.wbio), WriteFor::Inode(&inode.ei_devs_need_flush),
-                            Resume::queue(Queue::system_dfl()))
+                            Resume::queue(&*write_ref.write_submit_wq))
             .await;
 
         dio_write_end(d, &written);
@@ -296,6 +296,10 @@ async fn dio_write_loop<P: UserPage>(d: &mut Dio<P>, write_ref: &WriteRef, end: 
         if likely(d.iter.get().count() == 0) || written.ret.is_err() {
             return Ok(());
         }
+
+        // where the last write finished, maybe its write point's index update
+        // queue: the next may wait on the allocator for what's queued behind
+        requeue(Resume::queue(&*write_ref.write_submit_wq)).await;
 
         let opf = match d.sync {
             true  => c::req_op_REQ_OP_WRITE | c::REQ_SYNC | c::REQ_IDLE,

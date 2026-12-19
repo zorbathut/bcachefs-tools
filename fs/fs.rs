@@ -397,6 +397,16 @@ pub struct Fs {
     #[late(Workqueue::new(c"bcachefs_write_ref", WqFlags::FREEZABLE | WqFlags::PERCPU, 0), ENOMEM_fs_other_alloc)]
     pub write_ref_wq: Late<Workqueue, StateLock>,
 
+    /*
+     * The freelist's suppliers - discard, fast discard, invalidate - holding
+     * write refs as write_ref_wq's work does: writes wait on them for buckets,
+     * so they've a rescuer, and a queue of their own - write_ref_wq's
+     * long-running work mustn't sit ahead of them in it.
+     */
+    #[late(Workqueue::new(c"bcachefs_discard", WqFlags::FREEZABLE | WqFlags::MEM_RECLAIM | WqFlags::PERCPU, 0),
+           ENOMEM_fs_other_alloc)]
+    pub discard_wq: Late<Workqueue, StateLock>,
+
     #[late(Workqueue::new(c"bcachefs_promotes", WqFlags::FREEZABLE | WqFlags::PERCPU, 2), ENOMEM_fs_other_alloc)]
     pub promote_wq: Late<Workqueue, StateLock>,
     /* Promotes in flight, against their limit: data/promote.rs */
@@ -413,6 +423,17 @@ pub struct Fs {
                           WqFlags::HIGHPRI | WqFlags::FREEZABLE | WqFlags::MEM_RECLAIM | WqFlags::UNBOUND, 512),
            ENOMEM_fs_other_alloc)]
     pub btree_update_wq: Late<Workqueue, StateLock>,
+    /*
+     * A data write's continuations that may wait on the allocator - the next
+     * batch, the next write() of a dio: memory may be freed only by their
+     * finishing (swap on a loop device over a file of ours), so they've a
+     * rescuer - and a queue of their own, not behind an index update that
+     * frees what they wait on. Reads' is data/read.rs's.
+     */
+    #[late(Workqueue::new(c"bcachefs_write_submit", WqFlags::FREEZABLE | WqFlags::MEM_RECLAIM | WqFlags::UNBOUND, 0),
+           ENOMEM_fs_other_alloc)]
+    pub write_submit_wq: Late<Workqueue, StateLock>,
+
     #[late(BioSet::new(1), ENOMEM_bio_write_init)]
     pub(crate) bio_write: Late<BioSet<crate::data::write::StripeBio>, StateLock>,
     #[pin]
@@ -1501,6 +1522,11 @@ impl Fs {
     /// For work holding a write ref: going read-only drains it
     pub fn write_ref_wq(&self) -> &crate::os::workqueue::Queue {
         &self.write_ref_wq
+    }
+
+    /// For the freelist's suppliers, holding write refs: see discard_wq
+    pub fn discard_wq(&self) -> &crate::os::workqueue::Queue {
+        &self.discard_wq
     }
 
     /// @make's future, given a write ref - the filesystem, while it holds it;

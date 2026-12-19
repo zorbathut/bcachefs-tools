@@ -161,7 +161,7 @@ async fn writepage_task<'h>(io: &'h mut Io, write_ref: WriteRef) {
 
     let mut res = DiskReservation { c: write_ref, r: core::mem::take(&mut io.res) };
     let written = write(op, &mut res, WriteBio::Bio(&mut io.wbio), WriteFor::Inode(&inode.ei_devs_need_flush),
-                        Resume::queue(Queue::system_dfl()))
+                        Resume::queue(&*inode.fs().write_submit_wq))
         .await;
     writepage_io_done(io, written);
 }

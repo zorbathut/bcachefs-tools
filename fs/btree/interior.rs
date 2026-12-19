@@ -31,7 +31,7 @@ use crate::format::{BTREE_MAX_DEPTH, Bpos, Btree, Btrees, Deleted, JSET_KEYS_U64
 use crate::fs::{Fs, FsFlag, StateLock};
 use crate::journal::{entries::{EntryWriter, NoRoom}, journal::JournalFlag, pins::Pin};
 use crate::locking::six::SixLockType::SIX_LOCK_intent;
-use crate::locking::{Exclusive, ExclusiveGuard, Guard as _, Locked, LockedBy, Mutex, RwSem,
+use crate::locking::{Exclusive, ExclusiveGuard, Guard as _, Locked, LockedBy, MemallocFlags, Mutex, RwSem,
     SharedGuard};
 use crate::os::{kernel::local_clock, workqueue::{OnQueue, Own, ReffedWork, Workqueue, WqFlags}};
 use crate::types::Le64;
@@ -200,7 +200,12 @@ pub struct FsBtreeInteriorUpdates {
     pub(crate) work: ReffedWork<updates_work, OnQueue<crate::field!(worker)>>,
 }
 
+/*
+ * NOIO: a node written isn't reclaimable till its update completes, and what
+ * a write's index update needs - journal reclaim, the next split - waits on it
+ */
 fn updates_work(u: &FsBtreeInteriorUpdates) {
+    let _noio = MemallocFlags::noio();
     completion::worker(u.container().container())
 }
 

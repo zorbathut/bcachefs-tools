@@ -17,7 +17,7 @@ use crate::errcode::{BchError, Errcode};
 use crate::format::{Bkey, Btree, Level};
 use crate::fs::FsFlag as Flag;
 use crate::journal::journal::JournalFlag;
-use crate::locking::MemallocFlags;
+use crate::locking::{retry_gfp, MemallocFlags};
 use crate::os::kernel::{local_clock, num_online_cpus, race_fault};
 use crate::util::alloc::Vec;
 use crate::util::par::{self, Backend};
@@ -360,7 +360,15 @@ fn flush_sorted_sharded(
 
     *shards_total.place() += n_shards as u64;
 
-    let cnts = if n_shards > 1 { Vec::from_elem(FlushCounters::default(), n_shards).ok() } else { None };
+    let cnts = if n_shards > 1 {
+        let mut v = Vec::new();
+        v.reserve_gfp(n_shards, retry_gfp()).ok().map(|()| {
+            (0..n_shards).for_each(|_| v.push_within_capacity(FlushCounters::default()).ok().expect("reserved"));
+            v
+        })
+    } else {
+        None
+    };
 
     if let Some(mut cnts) = cnts {
         let wb_idx = wb.idx.get() as usize;

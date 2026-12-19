@@ -107,6 +107,16 @@ pub struct FsBtree {
                           WqFlags::HIGHPRI | WqFlags::FREEZABLE | WqFlags::MEM_RECLAIM | WqFlags::PERCPU, 2),
            ENOMEM_fs_other_alloc)]
     pub write_complete_wq: Late<Workqueue, StateLock>,
+    /*
+     * Where a node write's IO is submitted from, apart from its completion:
+     * completions take node locks, which a submitter waiting on the bounce
+     * pool may hold - behind them, a submission that would free a bounce
+     * would never run
+     */
+    #[late(Workqueue::new(c"bcachefs_btree_write_submit",
+                          WqFlags::HIGHPRI | WqFlags::FREEZABLE | WqFlags::MEM_RECLAIM | WqFlags::UNBOUND, 0),
+           ENOMEM_fs_other_alloc)]
+    pub write_submit_wq: Late<Workqueue, StateLock>,
 
     pub root_journal_res: JournalEntryRes,
 

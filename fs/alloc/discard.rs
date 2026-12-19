@@ -76,7 +76,7 @@ use crate::os::blkdev;
 use crate::os::kernel::{unlikely, READ};
 use crate::os::workqueue::ReffedWork;
 use crate::sb::members::{DevIoRef, DevWriteRefKind};
-use crate::util::alloc::Vec;
+use crate::util::alloc::{flags, Vec};
 use crate::util::atomic::try_update;
 use crate::util::futex::{futex_wait, futex_wake};
 use crate::util::gather::{Gather, GatherRef, Scope};
@@ -783,7 +783,12 @@ fn do_discards(fs: &Fs) {
     }
 }
 
+/*
+ * The freelist's suppliers run NOIO: writes, and so reclaim, wait on the
+ * buckets they free - reclaim IO from here would wait on itself.
+ */
 pub(crate) fn do_discards_work(d: &FsDiscards) {
+    let _noio = MemallocFlags::noio();
     do_discards(d.container())
 }
 
@@ -791,7 +796,7 @@ impl Fs {
     /// Kick the discard worker - unless the filesystem is going read-only;
     /// it takes its own write ref.
     pub fn do_discards_async(&self) {
-        self.discards.work.queue(self.write_ref_wq());
+        self.discards.work.queue(self.discard_wq());
     }
 
     /// A waiter on buckets waiting on discard: the worker kicked, its next run
@@ -816,6 +821,7 @@ impl Fs {
 /// A device's fast discard work: its queued buckets, each discarded and
 /// marked free once its discard completes.
 pub(crate) fn do_discards_fast(ca: &Dev) {
+    let _noio = MemallocFlags::noio();
     let fs = ca.fs();
     let s = SeqLock::new(DiscardState::default());
     let trans = crate::btree_trans!(fs);
@@ -854,11 +860,12 @@ pub(crate) fn do_discards_fast(ca: &Dev) {
 /// trigger's, for a bucket emptied by a transaction that needed no flush -
 /// or the open bucket's close, if it was emptied while open.
 pub(crate) fn fast_discard_bucket_add(ca: &Dev, bucket: u64) {
-    if ca.discard_fast.lock().push(bucket).is_err() {
+    // failing, the slow path discards it
+    if ca.discard_fast.lock().push_gfp(bucket, flags::NORETRY | flags::NOWARN).is_err() {
         return;
     }
     if dev_is_rw(ca) {
-        ca.discard_fast_work.queue(ca.fs().write_ref_wq());
+        ca.discard_fast_work.queue(ca.fs().discard_wq());
     }
 }
 
@@ -972,6 +979,7 @@ fn invalidate_one_bucket(t: &TransAttempt<'_, '_>, ca: &Dev, lru_k: BkeySC<'_>,
 /// A device's invalidate work: its read lru from the current time, wrapping
 /// round once, its cached buckets invalidated until it isn't short.
 pub(crate) fn do_invalidates_work(ca: &Dev) {
+    let _noio = MemallocFlags::noio();
     let fs = ca.fs();
     let trans = crate::btree_trans!(fs);
     let ret = (|| -> Result<(), BchError> {
@@ -1011,7 +1019,7 @@ impl Dev {
     /// going read-only.
     pub fn do_invalidates(&self) {
         if dev_is_rw(self) {
-            self.invalidate_work.queue(self.fs().write_ref_wq());
+            self.invalidate_work.queue(self.fs().discard_wq());
         }
     }
 }
